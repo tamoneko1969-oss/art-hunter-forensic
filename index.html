@@ -74,6 +74,16 @@
         </button>
       </div>
       <div id="keyStatus" class="text-[10px] font-mono mt-1 ml-1 text-neutral-600">Ključ se čuva samo lokalno na uređaju.</div>
+
+      <div class="flex items-center gap-2 bg-panel2 border border-line rounded-xl px-3 py-2 mt-2">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#FF6B00" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0"><circle cx="11" cy="11" r="7"></circle><path d="M21 21l-4.3-4.3"></path><path d="M11 7v8M7 11h8"></path></svg>
+        <input id="googleKey" type="password" autocomplete="off" spellcheck="false" placeholder="Google Vision ključ (opciono · Lens)"
+               class="flex-1 bg-transparent outline-none text-[13px] font-mono placeholder:text-neutral-600">
+        <button id="toggleGKey" class="text-neutral-500 hover:text-accent shrink-0" aria-label="Prikaži Google ključ">
+          <svg id="gEyeIcon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+        </button>
+      </div>
+      <div id="gKeyStatus" class="text-[10px] font-mono mt-1 ml-1 text-neutral-600">Reverzna pretraga: prepoznaje delo po slici (kao Lens).</div>
     </div>
   </div>
 </header>
@@ -278,7 +288,8 @@ const LS_KEY = 'ahf_state_v1';
 
 const state = {
   apiKey: '',
-  first: { image: null, result: null },
+  googleKey: '',
+  first: { image: null, result: null, sources: [], vision: null },
   deep: {
     macro: [],          // [{data, media}]
     angle: [],
@@ -286,7 +297,9 @@ const state = {
     substrate: 'platno',
     century: '19',
     price: '',
-    result: null
+    result: null,
+    sources: [],
+    vision: null
   }
 };
 
@@ -340,7 +353,7 @@ function openLightbox(src){ $('#lightbox-img').src = src; $('#lightbox').classLi
 /* =========================================================
    ANTHROPIC API
 ========================================================= */
-async function callClaude(images, prompt){
+async function callClaude(images, prompt, opts={}){
   const key = state.apiKey.trim();
   if(!key) throw new Error('Unesi Anthropic API ključ u zaglavlju.');
 
@@ -353,6 +366,16 @@ async function callClaude(images, prompt){
   });
   content.push({ type:'text', text: prompt });
 
+  const body = {
+    model: MODEL,
+    max_tokens: 3500,
+    messages:[{ role:'user', content }]
+  };
+  if(opts.webSearch){
+    // server-side alat: Anthropic sam izvršava pretragu i nastavlja odgovor
+    body.tools = [{ type:'web_search_20250305', name:'web_search', max_uses: 5 }];
+  }
+
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method:'POST',
     headers:{
@@ -361,11 +384,7 @@ async function callClaude(images, prompt){
       'anthropic-version':'2023-06-01',
       'anthropic-dangerous-direct-browser-access':'true'
     },
-    body: JSON.stringify({
-      model: MODEL,
-      max_tokens: 2500,
-      messages:[{ role:'user', content }]
-    })
+    body: JSON.stringify(body)
   });
 
   if(!res.ok){
@@ -375,7 +394,19 @@ async function callClaude(images, prompt){
   }
   const j = await res.json();
   const text = (j.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('\n');
-  return parseJSON(text);
+
+  // skupi izvore (web pretraga) za prikaz u izveštaju
+  const sources = [], seen = new Set();
+  (j.content||[]).forEach(b=>{
+    if(b.type==='web_search_tool_result' && Array.isArray(b.content)){
+      b.content.forEach(r=>{ if(r.url && !seen.has(r.url)){ seen.add(r.url); sources.push({title:r.title||r.url, url:r.url}); } });
+    }
+    if(b.type==='text' && Array.isArray(b.citations)){
+      b.citations.forEach(c=>{ if(c.url && !seen.has(c.url)){ seen.add(c.url); sources.push({title:c.title||c.url, url:c.url}); } });
+    }
+  });
+
+  return { result: parseJSON(text), sources };
 }
 
 function parseJSON(text){
@@ -389,20 +420,84 @@ function parseJSON(text){
 }
 
 /* =========================================================
+   GOOGLE VISION — reverzna pretraga slike (Web Detection)
+========================================================= */
+async function reverseImage(im){
+  const gkey = state.googleKey.trim();
+  if(!gkey) return null; // opciono — preskoči ako nema ključa
+
+  const res = await fetch('https://vision.googleapis.com/v1/images:annotate?key='+encodeURIComponent(gkey), {
+    method:'POST',
+    headers:{ 'content-type':'application/json' },
+    body: JSON.stringify({
+      requests:[{
+        image:{ content: im.data.split(',')[1] },
+        features:[{ type:'WEB_DETECTION', maxResults: 10 }]
+      }]
+    })
+  });
+  if(!res.ok){
+    let msg = 'Google Vision HTTP '+res.status;
+    try{ const j = await res.json(); msg = j.error?.message || msg; }catch(e){}
+    throw new Error(msg);
+  }
+  const j = await res.json();
+  const wd = j.responses?.[0]?.webDetection || {};
+  const bestGuess = wd.bestGuessLabels?.[0]?.label || '';
+  const entities = (wd.webEntities||[]).filter(e=>e.description).slice(0,8)
+                    .map(e=>({ description:e.description, score: e.score||0 }));
+  const pages = (wd.pagesWithMatchingImages||[]).slice(0,6)
+                    .map(p=>({ title: p.pageTitle || p.url, url: p.url }));
+  const fullMatches = (wd.fullMatchingImages||[]).length;
+  return { bestGuess, entities, pages, fullMatches };
+}
+
+function buildVisionContext(v){
+  if(!v) return '';
+  const ent = v.entities.map(e=>e.description).join(', ');
+  const pg = v.pages.map(p=>p.title).slice(0,5).join(' | ');
+  return `\n\nREVERZNA PRETRAGA SLIKE (Google Vision Web Detection) — JAKI DOKAZI, tretiraj kao polazište i proveri web pretragom:
+• Najverovatnije (best guess): "${v.bestGuess||'—'}"
+• Prepoznati entiteti (opadajuće po pouzdanosti): ${ent||'—'}
+• Naslovi stranica sa istom/sličnom slikom: ${pg||'—'}
+• Broj tačnih poklapanja slike na netu: ${v.fullMatches}
+Ako ovi nalazi ukazuju na konkretnog autora/delo, koristi ih kao primarnu atribuciju (uz proveru), a ne anonimnu procenu.`;
+}
+
+function visionCard(v){
+  if(!v) return '';
+  const hasMatch = v.bestGuess || v.entities.length || v.fullMatches;
+  if(!hasMatch) return `<div class="card p-4 fade-in"><p class="text-[10px] font-mono tracking-widest text-neutral-500 mb-1">// 🛰️ REVERZNA PRETRAGA SLIKE</p><p class="text-[12px] text-neutral-400">Google Vision nije našao vizuelno poklapanje na netu.</p></div>`;
+  return `<div class="card p-4 fade-in" style="border-color:#FF6B0055">
+    <p class="text-[10px] font-mono tracking-widest text-neutral-500 mb-2">// 🛰️ REVERZNA PRETRAGA SLIKE · GOOGLE LENS</p>
+    ${v.bestGuess?`<p class="text-[18px] font-extrabold grad-accent-text leading-tight">${v.bestGuess}</p>`:''}
+    <p class="text-[10px] text-neutral-500 font-mono mt-0.5">${v.fullMatches} tačnih poklapanja slike na netu</p>
+    ${v.entities.length?`<div class="flex flex-wrap gap-1.5 mt-3">${v.entities.map(e=>`<span class="chip px-2.5 py-1 text-[11px]">${e.description}</span>`).join('')}</div>`:''}
+    ${v.pages.length?`<div class="mt-3"><p class="text-[10px] text-neutral-500 mb-1">Pronađeno na:</p><ul class="space-y-1.5">${v.pages.slice(0,5).map(p=>`<li><a href="${p.url}" target="_blank" rel="noopener" class="flex gap-2 text-[12px] text-accent2 active:opacity-70"><span class="shrink-0">🔗</span><span class="truncate">${p.title}</span></a></li>`).join('')}</ul></div>`:''}
+  </div>`;
+}
+
+/* =========================================================
    PROMPTS
 ========================================================= */
-function firstShotPrompt(){
-  return `Ti si vrhunski forenzički istoričar umetnosti specijalizovan za otkrivanje "spavača" (sleeper-a) na buvljacima srednje Evrope i Balkana. Analiziraj priloženu fotografiju umetničkog dela.
+function firstShotPrompt(vision){
+  return `Ti si vrhunski forenzički istoričar umetnosti specijalizovan za otkrivanje "spavača" (sleeper-a) na buvljacima srednje Evrope i Balkana. Analiziraj priloženu fotografiju umetničkog dela.${buildVisionContext(vision)}
 
-VAŽNO — REGIONALNA SIDRA (aktivno razmotri, ne podrazumevaj "bez poklapanja"):
-• Srpski majstori: Paja Jovanović, Uroš Predić, Đorđe Krstić, Steva Todorović, Nadežda Petrović, Sava Šumanović, Milan Konjović, Petar Dobrović, Kosta Miličević, Marko Murat, Nikola Graovac, Beta Vukanović, Ljubomir Ivanović, Branko Popović, Vasa Pomorišac, Pjer Križanić, Mladen Josić, Ivan Radović, Zora Petrović, Milena Pavlović Barili, Đura Jakšić.
-• Srpske/balkanske škole: srpski realizam i akademizam (XIX v.), nazarenski crkveni slikari, vojvođanski portretisti, beogradska međuratna moderna, "Oblik" i "Lada" grupe, ikonopis i zograf tradicija.
-• Susedni regionalni autori za poređenje: mađarski (Munkácsy, Benczúr), hrvatski (Vlaho Bukovac, Bela Čikoš), češki/slovački i nemački majstori.
+KRUGOVI PRETRAGE — STROGO PO PRIORITETU (proceni REDOM, od Kruga 1 ka spolja):
+• KRUG 1 — JEZGRO i POLAZIŠTE (Austrija, Austrougarska monarhija, Nemačka): bidermajer, barok, bečka moderna i secesija (Waldmüller, Amerling, Pettenkofen, Makart, Klimt-krug), nemačke škole (Minhenska škola, Spitzweg, Lenbach, Menzel, Düsseldorfska škola). UVEK prvo proveri ovaj krug.
+• KRUG 2 — REGIONALNI PRSTEN (Mađarska, Češka, Poljska, Slovačka): Munkácsy, Benczúr, Mednyánszky (HU); Mucha, Brožík, Mařák (CZ); Matejko, Chełmoński, Malczewski (PL); slovačke akademske škole.
+• KRUG 3 — ŠIRI REGISTAR (Srbija, Rusija, Hrvatska, Slovenija i ostatak Evrope): Paja Jovanović, Uroš Predić, Nadežda Petrović, Sava Šumanović (RS); Rjepin, Ajvazovski, Šiškin (RU); Vlaho Bukovac, Celestin Medović (HR); Grohar, Jakopič (SI); ostali evropski majstori.
+• KRUG 4 — RATNI CRVENI REGISTAR: dela nestala/opljačkana u II sv. ratu.
+
+KORISTI WEB PRETRAGU (imaš alat web_search):
+• Pre zaključka, pretraži da PROVERIŠ atribuciju — npr. transkribovan potpis + "slikar", motiv + sumnjivi autor, aukcijske rezultate (Dorotheum, sličaj prodaje).
+• Za Krug 4 (Ratni crveni registar) OBAVEZNO pretraži baze nestalih/opljačkanih dela (Lost Art Foundation, Interpol Stolen Works of Art, ERR Project) i postavi "alert": true samo ako pretraga da realnu indikaciju.
+• Oslanjaj procene na nalaze iz pretrage kad god je moguće, ne samo na utisak.
 
 PRAVILA PROCENE:
-1. Ne favorizuj automatski austrijsko jezgro. Ako kompozicija, motiv (npr. balkanski/pravoslavni žanr, narodne nošnje, portreti iz Vojvodine/Srbije), kolorit ili rukopis ukazuju na region, regionalni prsten MORA dobiti realnu, neumanjenu procenu.
-2. PAŽLJIVO pročitaj svaki vidljiv potpis ili monogram — uključujući ĆIRILICU (npr. "Паја Ј.", "У. Предић", "Ђ. К."). Transkribuj ga i navedi u obrazloženju. Ćirilični potpis je jak signal regionalnog autorstva.
-3. Ako prepoznaš konkretnog regionalnog/srpskog autora ili školu, navedi ime u "label" polju regionalnog kruga, a ne generičko "škola".
+1. Proceni krugove REDOM, od Kruga 1 (austro-nemačko jezgro) ka spolja. Najveći prioritet i pažnju daj Krugu 1; tek ako se delo ne uklapa, pomeraj se na Krug 2, pa Krug 3. NE diži veštački procenat Kruga 3 (Srbija/Rusija/…) bez stvarne osnove.
+2. PAŽLJIVO pročitaj svaki vidljiv potpis ili monogram — uključujući ĆIRILICU (npr. "Паја Ј.", "Репинъ"). Transkribuj ga i navedi u obrazloženju. Ćirilica ukazuje na KRUG 3 (Srbija/Rusija), ne na jezgro.
+3. Svakom krugu daj realan procenat na osnovu dokaza. U "label" upiši konkretnog autora ili školu kad je prepoznat, a ne generičko "škola".
 
 Odgovori ISKLJUČIVO validnim JSON objektom (bez ikakvog teksta okolo), tačno u ovoj strukturi:
 {
@@ -418,9 +513,9 @@ Odgovori ISKLJUČIVO validnim JSON objektom (bez ikakvog teksta okolo), tačno u
     "note": "<kratko obrazloženje na srpskom>"
   },
   "radar": {
-    "austrian":  { "match": <0-100>, "label": "<najbliži stil: Bidermajer/Barok/Bečka moderna…>" },
-    "regional":  { "match": <0-100>, "label": "<konkretno ime srpskog/regionalnog autora ili škole ako je prepoznat, npr. 'Uroš Predić — krug' ili 'srpski akademizam XIX v.'>" },
-    "global":    { "match": <0-100>, "label": "<svetski majstor ili 'bez poklapanja'>" },
+    "austrian":  { "match": <0-100>, "label": "<KRUG 1: austro-nemački stil/autor — bidermajer/barok/bečka moderna/minhenska škola…>" },
+    "regional":  { "match": <0-100>, "label": "<KRUG 2: mađarski/češki/poljski/slovački autor ili škola>" },
+    "global":    { "match": <0-100>, "label": "<KRUG 3: srpski/ruski/hrvatski/slovenački ili ostali evropski autor>" },
     "warRed":    { "match": <0-100>, "label": "<rizik nestalog dela iz II sv. rata>", "alert": <true/false> }
   },
   "field_notes": ["<3-4 konkretna terenska saveta na srpskom: šta proveriti uživo>"]
@@ -428,7 +523,7 @@ Odgovori ISKLJUČIVO validnim JSON objektom (bez ikakvog teksta okolo), tačno u
 Budi realan i oprezan; ne izmišljaj atribucije bez osnova. Procente daj kao stručnu procenu verovatnoće.`;
 }
 
-function deepPrompt(){
+function deepPrompt(vision){
   const d = state.deep;
   const modNames = {
     impasto:'Potez četkice (Impasto) — analiza reljefa, dinamike i pravca rukopisa',
@@ -438,9 +533,11 @@ function deepPrompt(){
   const selected = d.modules.map(m=>modNames[m]).join('; ');
   return `Ti si forenzičar umetnina za srednju Evropu i Balkan. Imaš MAKRO fotografije (detalji) i VIŠEUGLOVNE fotografije (reljef pod kosim svetlom) istog dela.
 Analiziraj SAMO sledeće tražene module: ${selected || '(opšta forenzika)'}.
-Cena tražena na buvljaku: ${d.price ? d.price+' EUR' : 'nije uneta'}.
+Cena tražena na buvljaku: ${d.price ? d.price+' EUR' : 'nije uneta'}.${buildVisionContext(vision)}
 
-PALEOGRAFIJA — ako je taj modul tražen: pažljivo transkribuj SVAKI potpis/monogram, uključujući ĆIRILICU (npr. "Паја Јовановић", "У. Предић", "Ђ. Крстић", "Н. Петровић") i skraćene monograme. Razmotri srpske i regionalne autore kao realne kandidate, ne samo bečke. Ćirilica = jak signal srpskog/regionalnog porekla. Navedi tačnu transkripciju u nalazima i protumači stil pisma za dataciju.
+PALEOGRAFIJA — ako je taj modul tražen: pažljivo transkribuj SVAKI potpis/monogram, uključujući ĆIRILICU (npr. "Паја Јовановић", "У. Предић", "Ђ. Крстић", "Н. Петровић") i skraćene monograme. Kandidate proceni po prioritetu krugova: prvo austro-nemačko jezgro (Krug 1), pa Mađarska/Češka/Poljska/Slovačka (Krug 2), pa Srbija/Rusija/Hrvatska/Slovenija i ostatak (Krug 3). Ćirilica ukazuje na Krug 3 (Srbija/Rusija), ne na jezgro. Navedi tačnu transkripciju u nalazima i protumači stil pisma za dataciju.
+
+WEB PRETRAGA (imaš alat web_search): KORISTI je da proveriš transkribovan potpis/monogram kod stvarnih slikara, da dešifruješ pečate (Dorotheum, bečke galerije, austrougarska carina) i da uporediš procenjenu vrednost sa stvarnim aukcijskim rezultatima za "risk_reward". Oslanjaj zaključke na nalaze pretrage.
 
 Odgovori ISKLJUČIVO validnim JSON-om u ovoj strukturi:
 {
@@ -492,6 +589,15 @@ function radarSVG(r){
   </svg>`;
 }
 
+function sourcesHTML(sources){
+  if(!sources || !sources.length) return '';
+  return `<div class="card p-4 fade-in">
+    <p class="text-[10px] font-mono tracking-widest text-neutral-500 mb-2">// 🔎 IZVORI · WEB PRETRAGA</p>
+    <p class="text-[10px] text-neutral-500 mb-2">Zaključci su delom zasnovani na sledećim izvorima:</p>
+    <ul class="space-y-2">${sources.slice(0,8).map(s=>`<li><a href="${s.url}" target="_blank" rel="noopener" class="flex gap-2 text-[12px] text-accent2 active:opacity-70"><span class="shrink-0">🔗</span><span class="truncate">${s.title}</span></a></li>`).join('')}</ul>
+  </div>`;
+}
+
 function renderFirst(){
   const r = state.first.result;
   const box = $('#fs-results');
@@ -506,13 +612,14 @@ function renderFirst(){
                        /REPRO|PRINT/i.test(b.verdict||'') ? 'text-neutral-400' : 'text-neutral-200';
 
   const rings = [
-    {k:'austrian', color:'#FF6B00', lbl:'Krug 1 · Austrijsko jezgro', sub:'Bidermajer · barok · moderna'},
-    {k:'regional', color:'#FF8C32', lbl:'Krug 2 · Regionalni prsten', sub:'MAĐ · ČEŠ · SLK · NEM · SRB · HRV'},
-    {k:'global',   color:'#FFB066', lbl:'Krug 3 · Globalni registar', sub:'Svetski traženi majstori'},
+    {k:'austrian', color:'#FF6B00', lbl:'Krug 1 · Austro-nemačko jezgro', sub:'Austrija · Austrougarska · Nemačka'},
+    {k:'regional', color:'#FF8C32', lbl:'Krug 2 · Regionalni prsten', sub:'Mađarska · Češka · Poljska · Slovačka'},
+    {k:'global',   color:'#FFB066', lbl:'Krug 3 · Širi registar', sub:'Srbija · Rusija · Hrvatska · Slovenija · EU'},
     {k:'warRed',   color:'#E03131', lbl:'Krug 4 · Ratni crveni registar', sub:'Nestala dela II sv. rata'}
   ];
 
   box.innerHTML = `
+  ${visionCard(state.first.vision)}
   <!-- CARD 1 -->
   <div class="card p-4 fade-in">
     <p class="text-[10px] font-mono tracking-widest text-neutral-500 mb-2">// KARTICA 01 · BENCHMARK TEST</p>
@@ -580,6 +687,8 @@ function renderFirst(){
     <p class="text-[10px] font-mono tracking-widest text-neutral-500 mb-2">// TERENSKE BELEŠKE</p>
     <ul class="space-y-2">${r.field_notes.map(n=>`<li class="flex gap-2 text-[12px] text-neutral-300"><span class="text-accent">▸</span><span>${n}</span></li>`).join('')}</ul>
   </div>`:''}
+
+  ${sourcesHTML(state.first.sources)}
   `;
 
   $('#fs-badge').textContent = '✓ ANALIZA ZAVRŠENA';
@@ -601,6 +710,7 @@ function renderDeep(){
   }[rr.rating]||'#9CA3AF';
 
   box.innerHTML = `
+  ${visionCard(state.deep.vision)}
   <!-- OVERALL -->
   <div class="card p-4 fade-in">
     <p class="text-[10px] font-mono tracking-widest text-neutral-500 mb-3">// FORENZIČKI IZVEŠTAJ</p>
@@ -646,6 +756,8 @@ function renderDeep(){
     <div class="h-2 bg-panel2 rounded-full mt-3 overflow-hidden"><div class="h-full" style="width:${Math.min(100,(rr.coefficient||0)*20)}%;background:${ratingColor}"></div></div>
     <p class="text-[12px] text-neutral-300 mt-3 leading-relaxed">${rr.advice||''}</p>
   </div>
+
+  ${sourcesHTML(state.deep.sources)}
   `;
 }
 
@@ -679,7 +791,28 @@ function initKey(){
     inp.type = inp.type==='password' ? 'text':'password';
     $('#eyeIcon').style.opacity = inp.type==='text' ? '1':'.6';
   });
+
+  const ginp = $('#googleKey');
+  ginp.value = state.googleKey;
+  ginp.addEventListener('input', ()=>{ state.googleKey = ginp.value; save(); updateGKeyStatus(); });
+  $('#toggleGKey').addEventListener('click', ()=>{
+    ginp.type = ginp.type==='password' ? 'text':'password';
+    $('#gEyeIcon').style.opacity = ginp.type==='text' ? '1':'.6';
+  });
+
   updateKeyStatus();
+  updateGKeyStatus();
+}
+
+function updateGKeyStatus(){
+  const el = $('#gKeyStatus');
+  if(!state.googleKey.trim()){
+    el.textContent = 'Reverzna pretraga: prepoznaje delo po slici (kao Lens).';
+    el.className = 'text-[10px] font-mono mt-1 ml-1 text-neutral-600';
+  } else {
+    el.textContent = '✓ Reverzna pretraga slike aktivna (Google Vision).';
+    el.className = 'text-[10px] font-mono mt-1 ml-1 text-accent';
+  }
 }
 function updateKeyStatus(){
   const ok = /^sk-ant-/.test(state.apiKey.trim());
@@ -802,8 +935,17 @@ async function runFirstShot(){
   $('#fs-error').classList.add('hidden');
   setFsLoading(true);
   try{
-    const result = await callClaude([state.first.image], firstShotPrompt());
+    let vision = null;
+    try{ vision = await reverseImage(state.first.image); }
+    catch(ve){
+      console.warn('reverseImage:', ve.message);
+      $('#fs-error').textContent = '⚠ Reverzna pretraga (Google Vision) nije uspela: '+ve.message;
+      $('#fs-error').classList.remove('hidden');
+    }
+    state.first.vision = vision;
+    const { result, sources } = await callClaude([state.first.image], firstShotPrompt(vision), { webSearch:true });
     state.first.result = result;
+    state.first.sources = sources;
     renderFirst(); save();
     $('#fs-results').scrollIntoView({behavior:'smooth',block:'start'});
   }catch(e){
@@ -817,7 +959,7 @@ function setFsLoading(on){
   $('#fs-scan-btn').disabled = on || !state.first.image;
   $('#fs-scan-spinner').classList.toggle('hidden', !on);
   $('#fs-scan-icon').classList.toggle('hidden', on);
-  $('#fs-scan-label').textContent = on ? 'Forenzička analiza…' : 'Skeniraj umetničko delo';
+  $('#fs-scan-label').textContent = on ? 'Pretraga i analiza…' : 'Skeniraj umetničko delo';
   $('#fs-scan').classList.toggle('hidden', !on);
 }
 
@@ -884,9 +1026,20 @@ async function runDeep(){
   }
   setDeepLoading(true);
   try{
+    // reverzna pretraga na reprezentativnoj slici (prednost uglovnoj/celom delu)
+    let vision = null;
+    const repImg = state.deep.angle[0] || state.deep.macro[0];
+    try{ vision = await reverseImage(repImg); }
+    catch(ve){
+      console.warn('reverseImage:', ve.message);
+      $('#deep-error').textContent = '⚠ Reverzna pretraga (Google Vision) nije uspela: '+ve.message;
+      $('#deep-error').classList.remove('hidden');
+    }
+    state.deep.vision = vision;
     // cap to 12 images to keep payload sane
-    const result = await callClaude(imgs.slice(0,12), deepPrompt());
+    const { result, sources } = await callClaude(imgs.slice(0,12), deepPrompt(vision), { webSearch:true });
     state.deep.result = result;
+    state.deep.sources = sources;
     renderDeep(); save();
     $('#deep-results').scrollIntoView({behavior:'smooth',block:'start'});
   }catch(e){
@@ -900,7 +1053,7 @@ function setDeepLoading(on){
   $('#deep-scan-btn').disabled = on;
   $('#deep-spinner').classList.toggle('hidden', !on);
   $('#deep-icon').classList.toggle('hidden', on);
-  $('#deep-label').textContent = on ? 'Forenzička analiza…' : 'Pokreni forenzičku analizu';
+  $('#deep-label').textContent = on ? 'Pretraga i analiza…' : 'Pokreni forenzičku analizu';
 }
 
 /* =========================================================
