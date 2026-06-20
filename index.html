@@ -283,7 +283,8 @@
 /* =========================================================
    STATE
 ========================================================= */
-const MODEL = 'claude-opus-4-8';
+const MODEL_FIRST = 'claude-sonnet-4-6';  // First Shot: brza/jeftina terenska procena
+const MODEL_DEEP  = 'claude-opus-4-8';    // Deep Forensic: maksimalna dubina
 const LS_KEY = 'ahf_state_v1';
 
 const state = {
@@ -367,7 +368,7 @@ async function callClaude(images, prompt, opts={}){
   content.push({ type:'text', text: prompt });
 
   const body = {
-    model: MODEL,
+    model: opts.model || MODEL_DEEP,
     max_tokens: 3500,
     messages:[{ role:'user', content }]
   };
@@ -943,7 +944,7 @@ async function runFirstShot(){
       $('#fs-error').classList.remove('hidden');
     }
     state.first.vision = vision;
-    const { result, sources } = await callClaude([state.first.image], firstShotPrompt(vision), { webSearch:true });
+    const { result, sources } = await callClaude([state.first.image], firstShotPrompt(vision), { webSearch:true, model: MODEL_FIRST });
     state.first.result = result;
     state.first.sources = sources;
     renderFirst(); save();
@@ -1037,7 +1038,7 @@ async function runDeep(){
     }
     state.deep.vision = vision;
     // cap to 12 images to keep payload sane
-    const { result, sources } = await callClaude(imgs.slice(0,12), deepPrompt(vision), { webSearch:true });
+    const { result, sources } = await callClaude(imgs.slice(0,12), deepPrompt(vision), { webSearch:true, model: MODEL_DEEP });
     state.deep.result = result;
     state.deep.sources = sources;
     renderDeep(); save();
